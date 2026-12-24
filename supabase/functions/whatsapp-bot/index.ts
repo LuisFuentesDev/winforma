@@ -20,8 +20,12 @@ const WA_TOKEN = env("WHATSAPP_TOKEN");
 const WA_PHONE_ID = env("WHATSAPP_PHONE_NUMBER_ID");
 const WA_VERIFY_TOKEN = env("WHATSAPP_VERIFY_TOKEN");
 const WA_APP_SECRET = env("WHATSAPP_APP_SECRET");
-// Números autorizados, con código de país y separados por coma: 569..., 569...
-const WA_ALLOWED = env("WHATSAPP_ALLOWED").split(",").map((n) => n.replace(/\D/g, "")).filter(Boolean);
+// Números autorizados, con código de país. WHATSAPP_ALLOWED lleva varios separados por coma;
+// para sumar a una persona sin reescribir la lista: WHATSAPP_ALLOWED_NOMBRE=569...
+const WA_ALLOWED = Object.entries(Deno.env.toObject())
+  .filter(([name]) => name === "WHATSAPP_ALLOWED" || name.startsWith("WHATSAPP_ALLOWED_"))
+  .flatMap(([, value]) => value.split(","))
+  .map((n) => n.replace(/\D/g, "")).filter(Boolean);
 const CANVA_ID = env("CANVA_CLIENT_ID");
 const CANVA_SECRET = env("CANVA_CLIENT_SECRET");
 const CANVA_TEMPLATE = env("CANVA_TEMPLATE_ID", "EAHefZasyig");
