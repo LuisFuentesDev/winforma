@@ -250,6 +250,16 @@ function buildPostHtml(paragraphs: string[]) {
   return `<div class='winf-body' style='padding-top:30px; font-size:18px; line-height:1.6;'>${blocks}</div>`;
 }
 
+// Si la publicación salió del bot de WhatsApp, manda la sección elegida ahí.
+async function getBotCategory(supabase: SupabaseClient, mediaId: string): Promise<string | null> {
+  const { data } = await supabase
+    .from("bot_drafts")
+    .select("category")
+    .eq("ig_media_id", mediaId)
+    .maybeSingle();
+  return data?.category ?? null;
+}
+
 async function fetchInstagramMedia(limit: number, token: string) {
   const url = new URL("https://graph.instagram.com/me/media");
   url.searchParams.set("fields", "id,caption,media_type,media_url,thumbnail_url,permalink,timestamp");
@@ -423,7 +433,8 @@ Deno.serve(async (req) => {
         continue;
       }
 
-      const category = guessCategory(paragraphs.join(" "), site);
+      const category = (site === "winforma" ? await getBotCategory(supabase, media.id) : null) ??
+        guessCategory(paragraphs.join(" "), site);
       // La imagen va antes que OpenAI: si falla, el cron reintenta sin haber
       // pagado una reescritura que se pierde. El nombre usa media.id (no el
       // slug) porque el título aún no existe y así el reintento pisa el mismo archivo.

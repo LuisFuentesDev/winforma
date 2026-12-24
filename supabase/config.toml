@@ -1,1 +1,10 @@
 project_id = "vgjxomnwhiihtukgjnmt"
+
+# Meta no envía JWT: la función valida la firma X-Hub-Signature-256.
+[functions.whatsapp-bot]
+verify_jwt = false
+
+# El cron llama con la publishable key, que no es un JWT: con la verificación
+# activa, un despliegue podría cortar la sincronización de la web.
+[functions.instagram-sync]
+verify_jwt = false
