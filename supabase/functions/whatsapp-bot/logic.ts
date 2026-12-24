@@ -29,7 +29,18 @@ export const HELP = [
   "/titular nuevo titular",
   "/cuerpo nuevo texto",
   "/cancelar",
+  "/cola para ver lo que está por salir",
 ].join("\n");
+
+/** Hora de Chile: "16:45", o "00:15 del 25-12" si no es hoy. */
+export function santiagoTime(iso: string, now = new Date()) {
+  const part = (date: Date, options: Intl.DateTimeFormatOptions) =>
+    new Intl.DateTimeFormat("es-CL", { timeZone: "America/Santiago", ...options }).format(date);
+  const date = new Date(iso);
+  const time = part(date, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const day = (value: Date) => part(value, { day: "numeric", month: "numeric" });
+  return day(date) === day(now) ? time : `${time} del ${day(date)}`;
+}
 
 export function categoryFor(etiqueta: string): string | null {
   const key = etiqueta.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();

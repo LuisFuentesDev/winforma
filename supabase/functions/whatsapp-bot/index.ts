@@ -6,6 +6,7 @@ import {
   HELP,
   parseCommand,
   parsePost,
+  santiagoTime,
   videoFormat,
   validSignature,
   WEB_MIN,
@@ -77,8 +78,10 @@ type Message = {
   image?: Media;
   video?: Media;
   document?: Media;
-  interactive?: { button_reply?: { id: string } };
+  interactive?: { button_reply?: { id: string }; list_reply?: { id: string } };
 };
+
+type Queued = Pick<Draft, "id" | "version" | "wa_from" | "titular"> & { sale_en: string };
 
 /** Trabajo externo en espera. Viaja completo entre una ejecución y la siguiente. */
 type Step = {
@@ -125,6 +128,13 @@ function send(to: string, message: Record<string, unknown>) {
     body: JSON.stringify({ messaging_product: "whatsapp", to, ...message }),
   });
 }
+
+const buttons = (draft: { id: string; version: number }, options: [string, string][]) => ({
+  buttons: options.map(([action, title]) => ({
+    type: "reply",
+    reply: { id: `${action}:${draft.id}:${draft.version}`, title },
+  })),
+});
 
 const say = (to: string, body: string) => send(to, { type: "text", text: { body } });
 
@@ -316,13 +326,7 @@ async function preview(id: string) {
       type: "button",
       header,
       body: { text: `${shown}\n\n${notes.join("\n")}` },
-      action: {
-        buttons: [["publicar", "Publicar"], ["corregir", "Corregir"], ["cancelar", "Cancelar"]]
-          .map(([action, title]) => ({
-            type: "reply",
-            reply: { id: `${action}:${draft.id}:${draft.version}`, title },
-          })),
-      },
+      action: buttons(draft, [["publicar", "Publicar"], ["corregir", "Corregir"], ["cancelar", "Cancelar"]]),
     },
   });
 }
@@ -429,7 +433,7 @@ async function advance(first: Step) {
         must(await db.from("bot_drafts").update({ status: "open" })
           .eq("id", draft.id).eq("status", "publishing"));
       }
-      return report(draft.wa_from, error);
+      return report(draft.wa_from, error, current.stage === "instagram" ? draft : undefined);
     }
     if (step === current) await sleep(3000);
   }
@@ -478,6 +482,7 @@ async function onText(from: string, text: string) {
   if (command?.name === "post") {
     return say(from, "Manda la foto o el video con /post escrito en el mismo mensaje.");
   }
+  if (command?.name === "cola") return showQueue(from);
   const draft = await openDraft(from);
   if (!draft) return say(from, HELP);
 
@@ -532,27 +537,105 @@ async function publishToWeb(permalink: string): Promise<string | null> {
   return null;
 }
 
-async function publish(from: string, id: string, version: number) {
-  // Cambio atómico: dos toques al botón, o un botón antiguo, no publican dos veces.
-  const draft: Draft | null = must(await db.from("bot_drafts").update({ status: "publishing" })
-    .eq("id", id).eq("wa_from", from).eq("version", version).eq("status", "open")
-    .not("image_path", "is", null).not("cuerpo", "is", null)
-    .select("*").maybeSingle());
-  if (!draft) return say(from, "Esa vista previa ya no está vigente. Usa la más reciente.");
+const queue = async (): Promise<Queued[]> => must(await db.rpc("bot_cola")) ?? [];
 
-  const setStatus = async (values: Record<string, unknown>) =>
-    must(await db.from("bot_drafts").update(values).eq("id", id));
-  const caption = buildCaption(draft.titular, draft.cuerpo!);
-  if (caption.length > CAPTION_MAX) {
-    await setStatus({ status: "open" });
+/** Muestra una noticia en cola, con sus botones. */
+async function queueCard(from: string, id: string) {
+  const item = (await queue()).find((row) => row.id === id);
+  if (!item) return say(from, "Esa noticia ya no está en la cola.");
+  const options: [string, string][] = [["ahora", "Publicar ahora"], ["cancelar", "Cancelar"]];
+  if (item.wa_from === from) options.splice(1, 0, ["corregir", "Corregir"]);
+  return send(from, {
+    type: "interactive",
+    interactive: {
+      type: "button",
+      body: { text: `🕒 En cola: *${item.titular.slice(0, 300)}*\nSale cerca de las ${santiagoTime(item.sale_en)}.` },
+      action: buttons(item, options),
+    },
+  });
+}
+
+async function showQueue(from: string) {
+  const items = await queue();
+  if (!items.length) return say(from, "No hay noticias en cola.");
+  const more = items.length > 10 ? `\nMuestro las primeras 10 de ${items.length}.` : "";
+  return send(from, {
+    type: "interactive",
+    interactive: {
+      type: "list",
+      body: { text: `Noticias en cola: ${items.length}. Elige una para publicarla ahora, corregirla o cancelarla.${more}` },
+      action: {
+        button: "Ver cola",
+        sections: [{
+          title: "En orden de salida",
+          rows: items.slice(0, 10).map((item) => ({
+            id: `ver:${item.id}:${item.version}`,
+            title: santiagoTime(item.sale_en),
+            description: item.titular.slice(0, 72),
+          })),
+        }],
+      },
+    },
+  });
+}
+
+/** Hay que esperar turno: la persona decide si esperar o publicar ahora. */
+async function offerQueue(draft: Draft) {
+  const waiting = (await queue()).length;
+  const turn: string = must(await db.rpc("bot_cola_turno"));
+  const reason = waiting
+    ? `Hay ${waiting === 1 ? "1 noticia" : `${waiting} noticias`} en cola.`
+    : "La última noticia salió hace poco.";
+  return send(draft.wa_from, {
+    type: "interactive",
+    interactive: {
+      type: "button",
+      body: {
+        text: `🕒 ${reason}\n*${draft.titular.slice(0, 300)}*\n\nSi la agregas a la cola, saldría cerca de las ${santiagoTime(turn)}.`,
+      },
+      action: buttons(draft, [["ahora", "Publicar ahora"], ["cola", "Agregar a la cola"], ["cancelar", "Cancelar"]]),
+    },
+  });
+}
+
+async function publish(from: string, id: string, version: number, mode: "normal" | "cola" | "ahora") {
+  const saved: Draft | null = must(await db.from("bot_drafts").select("*").eq("id", id).maybeSingle());
+  if (saved?.status === "open" && saved.version === version && saved.cuerpo &&
+    buildCaption(saved.titular, saved.cuerpo).length > CAPTION_MAX) {
     return say(from, `El texto pasa los ${CAPTION_MAX} caracteres. Acórtalo con /cuerpo.`);
   }
+  // Cambio atómico: dos toques al botón, o un botón antiguo, no publican dos veces.
+  const [draft]: Draft[] = must(
+    await db.rpc("bot_publicar", { p_id: id, p_version: version, p_de: from, p_modo: mode }),
+  ) ?? [];
+  if (!draft) {
+    if (saved?.status === "queued") return queueCard(from, id);
+    const ready = saved?.status === "open" && saved.wa_from === from && saved.version === version &&
+      saved.image_path && saved.cuerpo;
+    return ready && mode === "normal"
+      ? offerQueue(saved)
+      : say(from, "Esa vista previa ya no está vigente. Usa la más reciente.");
+  }
+  if (draft.status === "queued") return queueCard(from, id);
+  if (draft.wa_from !== from) await say(from, `Publicando ahora: *${draft.titular}*`);
+  return publishNow(draft);
+}
 
+/** La llama el cron cada vez que a una noticia le toca salir. */
+async function publishNext() {
+  const [draft]: Draft[] = must(await db.rpc("bot_siguiente")) ?? [];
+  if (draft) await publishNow(draft);
+}
+
+/** El borrador ya viene tomado, en estado "publishing". */
+async function publishNow(draft: Draft) {
+  const from = draft.wa_from;
+  const caption = buildCaption(draft.titular, draft.cuerpo!);
   let container: string;
   try {
-    await say(from, draft.formato === "imagen"
-      ? "Publicando en Instagram…"
-      : "Publicando en Instagram. Los videos demoran unos minutos, te aviso.");
+    // Si este aviso falla, la noticia sale igual.
+    await say(from, `Publicando en Instagram: *${draft.titular}*` +
+      (draft.formato === "imagen" ? "" : "\nLos videos demoran unos minutos, te aviso.")).catch(console.error);
     const media = draft.formato === "imagen"
       ? { image_url: await signedUrl(draft.image_path!) }
       // La portada se toma a los 2 segundos, cuando el titular ya está en pantalla.
@@ -565,10 +648,10 @@ async function publish(from: string, id: string, version: number) {
     }));
   } catch (error) {
     // Todavía no se publica nada, así que se puede reintentar con el mismo botón.
-    await setStatus({ status: "open" });
-    throw error;
+    must(await db.from("bot_drafts").update({ status: "open" }).eq("id", draft.id));
+    return report(from, error, draft);
   }
-  return advance({ stage: "instagram", id: container, draftId: id, rev: draft.render_rev, since: Date.now() });
+  return advance({ stage: "instagram", id: container, draftId: draft.id, rev: draft.render_rev, since: Date.now() });
 }
 
 async function checkInstagram(step: Step, draft: Draft): Promise<Step | null> {
@@ -625,34 +708,60 @@ async function finish(draft: Draft, container: string, account: string, headers:
   }
   const webStatus = web ??
     (webLength(caption) < WEB_MIN ? "no se sube, el texto es muy corto" : "aparecerá en la próxima revisión automática");
-  return say(from, `✅ Publicado\nInstagram: ${permalink || "listo"}\nWeb: ${webStatus}`);
+  return say(from, `✅ Publicado: *${draft.titular}*\nInstagram: ${permalink || "listo"}\nWeb: ${webStatus}`);
 }
 
 async function onButton(from: string, buttonId: string) {
   const [action, id, version] = buttonId.split(":");
-  if (action === "publicar") return publish(from, id, Number(version));
+  if (action === "publicar") return publish(from, id, Number(version), "normal");
+  if (action === "ahora" || action === "cola") return publish(from, id, Number(version), action);
+  if (action === "ver") return queueCard(from, id);
 
   const draft = await openDraft(from);
+  const queued = (await queue()).find((item) => item.id === id);
+  if (queued) return leaveQueue(from, queued, action, draft);
   if (!draft || draft.id !== id) return say(from, "Ese borrador ya no está abierto.");
   if (action === "cancelar") {
     await edit(draft, { status: "cancelled" });
     return say(from, "Borrador cancelado.");
   }
-  return say(from, "Mándame el cambio así:\n\n/titular nuevo titular\n\n/cuerpo nuevo texto\n\nPara cambiar la foto o el video, manda otro /post.");
+  return say(from, HOW_TO_EDIT);
+}
+
+const HOW_TO_EDIT =
+  "Mándame el cambio así:\n\n/titular nuevo titular\n\n/cuerpo nuevo texto\n\nPara cambiar la foto o el video, manda otro /post.";
+
+/** Cualquiera del equipo puede cancelar algo en cola; corregirlo, solo quien lo mandó. */
+async function leaveQueue(from: string, item: Queued, action: string, open: Draft | null) {
+  const fix = action === "corregir";
+  if (fix && item.wa_from !== from) return say(from, "Solo puede corregirla quien la mandó.");
+  if (fix && open) {
+    return say(from, `Primero publica o cancela el borrador que tienes abierto: *${open.titular}*`);
+  }
+  const moved = must(await db.from("bot_drafts")
+    .update({ status: fix ? "open" : "cancelled", updated_at: new Date().toISOString() })
+    .eq("id", item.id).eq("status", "queued").select("id").maybeSingle());
+  if (!moved) return say(from, "Esa noticia ya no está en la cola.");
+  if (fix) return say(from, `La saqué de la cola. ${HOW_TO_EDIT}`);
+  if (item.wa_from !== from) {
+    await say(item.wa_from, `Alguien del equipo canceló tu noticia en cola: *${item.titular}*`).catch(console.error);
+  }
+  return say(from, `Cancelada: *${item.titular}*`);
 }
 
 // ---------- Webhook ----------
 
-async function report(to: string, error: unknown) {
+async function report(to: string, error: unknown, draft?: Draft) {
   console.error(error);
   const reason = error instanceof UserError ? error.message : "Algo falló de mi lado.";
-  await say(to, `❌ ${reason}`).catch(console.error);
+  const which = draft ? `\nNo se publicó: *${draft.titular}*. Para reintentar, toca Publicar en su vista previa.` : "";
+  await say(to, `❌ ${reason}${which}`).catch(console.error);
 }
 
 async function handle(message: Message) {
   try {
     const media = message.image ?? message.video ?? message.document;
-    const button = message.interactive?.button_reply?.id;
+    const button = (message.interactive?.button_reply ?? message.interactive?.list_reply)?.id;
     if (media) await newPost(message.from, media);
     else if (button) await onButton(message.from, button);
     else if (message.text) await onText(message.from, message.text.body);
@@ -686,6 +795,11 @@ Deno.serve(async (req) => {
   }
   if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
 
+  // Aviso del cron. No necesita clave: solo saca lo que ya está aprobado y en hora.
+  if (url.searchParams.has("cola")) {
+    inBackground(publishNext().catch(console.error));
+    return Response.json({ ok: true });
+  }
   if (SERVICE_KEY && req.headers.get("authorization") === `Bearer ${SERVICE_KEY}`) {
     inBackground(advance(await req.json()));
     return Response.json({ ok: true });
