@@ -241,23 +241,44 @@ function slugify(text: string) {
   return (normalized.slice(0, 90).replace(/-+$/g, "") || "nota");
 }
 
+function escapeHtml(text: string) {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 function buildPostHtml(paragraphs: string[]) {
   const blocks = paragraphs
     .filter(Boolean)
-    .map((paragraph) => `<p style='text-align:justify; margin-top: 15px;'>${paragraph.trim()}</p>`)
+    .map((paragraph) => `<p style='text-align:justify; margin-top: 15px;'>${escapeHtml(paragraph.trim())}</p>`)
     .join("");
 
   return `<div class='winf-body' style='padding-top:30px; font-size:18px; line-height:1.6;'>${blocks}</div>`;
 }
 
-// Si la publicación salió del bot de WhatsApp, manda la sección elegida ahí.
-async function getBotCategory(supabase: SupabaseClient, mediaId: string): Promise<string | null> {
+type BotDraft = { category: string | null; titular: string; cuerpo: string };
+
+// Si la publicación salió del bot de WhatsApp, mandan la sección y el texto que revisó el equipo.
+async function getBotDraft(supabase: SupabaseClient, mediaId: string): Promise<BotDraft | null> {
   const { data } = await supabase
     .from("bot_drafts")
-    .select("category")
+    .select("category, titular, cuerpo")
     .eq("ig_media_id", mediaId)
     .maybeSingle();
-  return data?.category ?? null;
+  return data;
+}
+
+function firstSentence(text: string) {
+  return text.match(/^.+?[.!?](?=\s|$)/)?.[0] ?? text;
+}
+
+/** Arma la nota con el texto original, sin IA. Sin titular, usa el primer párrafo. */
+function originalArticle(paragraphs: string[], titular?: string) {
+  const lead = paragraphs[0] ?? "";
+  const title = makeSeoTitle(titular || (lead.length <= 160 ? lead : firstSentence(lead)));
+  const rest = removeDuplicateLeadTitle(title, paragraphs);
+  const body = rest.length ? rest : paragraphs;
+  const sentence = firstSentence(body[0] ?? title);
+  const summary = sentence.length <= 160 ? sentence : `${makeMetaDescription([sentence], 150)}…`;
+  return { title, summary, body: buildPostHtml(body) };
 }
 
 async function fetchInstagramMedia(limit: number, token: string) {
@@ -384,7 +405,7 @@ async function uploadImageToStorage(
 
 Deno.serve(async (req) => {
   try {
-    if (!OPENAI_API_KEY || !BASE_URL || !BASE_SERVICE_ROLE_KEY) {
+    if (!BASE_URL || !BASE_SERVICE_ROLE_KEY) {
       return json({ error: "Missing required secrets" }, 500);
     }
 
@@ -433,8 +454,8 @@ Deno.serve(async (req) => {
         continue;
       }
 
-      const category = (site === "winforma" ? await getBotCategory(supabase, media.id) : null) ??
-        guessCategory(paragraphs.join(" "), site);
+      const draft = site === "winforma" ? await getBotDraft(supabase, media.id) : null;
+      const category = draft?.category ?? guessCategory(paragraphs.join(" "), site);
       // La imagen va antes que OpenAI: si falla, el cron reintenta sin haber
       // pagado una reescritura que se pierde. El nombre usa media.id (no el
       // slug) porque el título aún no existe y así el reintento pisa el mismo archivo.
@@ -442,14 +463,34 @@ Deno.serve(async (req) => {
       const imageUrl = remoteImageUrl
         ? await uploadImageToStorage(supabase, remoteImageUrl, `ig-${site}-${media.id || slugify(permalink)}`)
         : null;
-      const { title, summary, body } = await rewriteWithOpenAI(paragraphs, category, site);
+      let article;
+      if (draft) {
+        article = originalArticle(captionToParagraphs(draft.cuerpo), draft.titular);
+      } else {
+        try {
+          article = await rewriteWithOpenAI(paragraphs, category, site);
+        } catch (error) {
+          // Sin créditos o con OpenAI caído, Winforma publica el texto original.
+          if (site !== "winforma") throw error;
+          console.error("OpenAI no disponible, se usa el texto original:", error);
+          article = originalArticle(paragraphs);
+        }
+      }
+      const { title, summary, body } = article;
       const finalSummary = summary || makeMetaDescription(removeDuplicateLeadTitle(title, paragraphs), 110);
-      const slug = slugify(title || `instagram-${media.id || "post"}`);
+      const baseSlug = slugify(title || `instagram-${media.id || "post"}`);
+      // Con el titular original es fácil repetir un slug: nunca se pisa una nota existente.
+      const { data: taken } = await supabase
+        .from("articles")
+        .select("id")
+        .eq("slug", baseSlug)
+        .maybeSingle();
+      const slug = taken ? `${baseSlug}-${media.id.slice(-6)}` : baseSlug;
       const publishedAt = media.timestamp || new Date().toISOString();
 
       const { data, error } = await supabase
         .from("articles")
-        .upsert({
+        .insert({
           slug,
           title,
           summary: finalSummary,
@@ -462,8 +503,6 @@ Deno.serve(async (req) => {
           breaking: false,
           status: "published",
           published_at: publishedAt,
-        }, {
-          onConflict: "slug",
         })
         .select("id, slug")
         .single();
@@ -479,7 +518,7 @@ Deno.serve(async (req) => {
       }
 
       if (!data) {
-        throw new Error("Upsert returned no data");
+        throw new Error("Insert returned no data");
       }
 
       return json({
