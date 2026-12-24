@@ -19,7 +19,7 @@ const CATEGORIES: Record<string, string> = {
 export const HELP = [
   "*Bot Winforma*",
   "",
-  "Manda una foto con este texto:",
+  "Manda una foto o un video con este texto:",
   "/post local",
   "Titular de la noticia",
   "Cuerpo de la noticia",
@@ -34,6 +34,11 @@ export const HELP = [
 export function categoryFor(etiqueta: string): string | null {
   const key = etiqueta.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
   return CATEGORIES[key] ?? null;
+}
+
+/** Plantilla de video según las medidas que informa Canva. */
+export function videoFormat(size?: { width: number; height: number }) {
+  return size && size.width > size.height ? "horizontal" : "vertical";
 }
 
 export type Command = { name: string; arg: string; body: string };

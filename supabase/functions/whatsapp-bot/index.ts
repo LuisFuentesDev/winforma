@@ -6,6 +6,7 @@ import {
   HELP,
   parseCommand,
   parsePost,
+  videoFormat,
   validSignature,
   WEB_MIN,
   webLength,
@@ -24,6 +25,10 @@ const WA_ALLOWED = env("WHATSAPP_ALLOWED").split(",").map((n) => n.replace(/\D/g
 const CANVA_ID = env("CANVA_CLIENT_ID");
 const CANVA_SECRET = env("CANVA_CLIENT_SECRET");
 const CANVA_TEMPLATE = env("CANVA_TEMPLATE_ID", "EAHefZasyig");
+const CANVA_VIDEO_TEMPLATES = {
+  vertical: env("CANVA_TEMPLATE_VERTICAL", "EAHeqQKBDA4"),
+  horizontal: env("CANVA_TEMPLATE_HORIZONTAL", "EAHeqSb6eNg"),
+};
 const SITE_URL = env("SITE_URL", "https://winforma.cl").replace(/\/$/, "");
 
 const WA_API = "https://graph.facebook.com/v25.0";
@@ -31,6 +36,13 @@ const IG_API = "https://graph.instagram.com";
 const CANVA_API = "https://api.canva.com/rest/v1";
 const BUCKET = "bot-drafts";
 const SITE = "winforma";
+const BOT_URL = `${BASE_URL}/functions/v1/whatsapp-bot`;
+
+// La función tiene 256 MB de memoria y vive máximo 150 s.
+const VIDEO_MAX = 60 * 1024 * 1024;
+const WA_VIDEO_MAX = 16 * 1024 * 1024; // límite de WhatsApp para enviar videos
+const STEP_MS = 50_000;
+const WAIT_MAX_MS = 12 * 60_000;
 
 const db = createClient(BASE_URL, SERVICE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
@@ -42,6 +54,7 @@ type Draft = {
   status: string;
   etiqueta: string;
   category: string | null;
+  formato: "imagen" | "video" | "vertical" | "horizontal";
   titular: string;
   cuerpo: string | null;
   canva_asset_id: string | null;
@@ -58,8 +71,18 @@ type Message = {
   type: string;
   text?: { body: string };
   image?: Media;
+  video?: Media;
   document?: Media;
   interactive?: { button_reply?: { id: string } };
+};
+
+/** Trabajo externo en espera. Viaja completo entre una ejecución y la siguiente. */
+type Step = {
+  stage: "asset-uploads" | "autofills" | "exports" | "instagram";
+  id: string;
+  draftId: string;
+  rev: number;
+  since: number;
 };
 
 /** Error cuyo texto se le puede mostrar a la persona. */
@@ -74,7 +97,7 @@ function must<T>(result: { data: T; error: { message: string } | null }): T {
 
 // deno-lint-ignore no-explicit-any
 async function request(label: string, url: string, init: RequestInit = {}): Promise<any> {
-  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(45_000) });
+  const response = await fetch(url, { signal: AbortSignal.timeout(45_000), ...init });
   const text = await response.text();
   if (!response.ok) {
     console.error(`${label} ${response.status}: ${text.slice(0, 500)}`);
@@ -85,7 +108,7 @@ async function request(label: string, url: string, init: RequestInit = {}): Prom
 
 async function download(label: string, url: string, headers: HeadersInit = {}) {
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(45_000) });
-  if (!response.ok) throw new UserError(`${label}: no pude descargar la imagen.`);
+  if (!response.ok) throw new UserError(`${label}: no pude descargar el archivo.`);
   return new Uint8Array(await response.arrayBuffer());
 }
 
@@ -103,7 +126,10 @@ const say = (to: string, body: string) => send(to, { type: "text", text: { body 
 
 async function whatsappMedia(id: string) {
   const auth = { Authorization: `Bearer ${WA_TOKEN}` };
-  const { url } = await request("WhatsApp", `${WA_API}/${id}`, { headers: auth });
+  const { url, file_size } = await request("WhatsApp", `${WA_API}/${id}`, { headers: auth });
+  if (file_size > VIDEO_MAX) {
+    throw new UserError(`El archivo pesa ${Math.round(file_size / 1048576)} MB y el máximo es 60 MB.`);
+  }
   return download("WhatsApp", url, auth);
 }
 
@@ -161,26 +187,53 @@ async function canvaToken(): Promise<string> {
 }
 
 // deno-lint-ignore no-explicit-any
-async function canvaJob(path: string, init: RequestInit): Promise<any> {
-  const headers = { Authorization: `Bearer ${await canvaToken()}` };
-  let { job } = await request("Canva", `${CANVA_API}/${path}`, {
-    method: "POST",
+async function canva(path: string, init: RequestInit = {}): Promise<any> {
+  const { job } = await request("Canva", `${CANVA_API}/${path}`, {
     ...init,
-    headers: { ...headers, ...init.headers },
+    headers: { Authorization: `Bearer ${await canvaToken()}`, ...init.headers },
   });
-  for (let attempt = 0; job.status === "in_progress" && attempt < 25; attempt++) {
-    await sleep(1500);
-    ({ job } = await request("Canva", `${CANVA_API}/${path}/${job.id}`, { headers }));
-  }
-  if (job.status !== "success") {
-    console.error(`Canva ${path}: ${JSON.stringify(job.error ?? job.status)}`);
-    throw new UserError("Canva no pudo terminar la gráfica.");
+  if (job.status === "failed") {
+    console.error(`Canva ${path}: ${JSON.stringify(job.error)}`);
+    throw new UserError("Canva no pudo terminar la pieza.");
   }
   return job;
 }
 
-const canvaJson = (path: string, body: unknown) =>
-  canvaJob(path, { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const canvaJson = (path: string, body: unknown): RequestInit & { path: string } => ({
+  path,
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+async function canvaWait({ path, ...init }: RequestInit & { path: string }) {
+  let job = await canva(path, init);
+  for (let attempt = 0; job.status === "in_progress" && attempt < 25; attempt++) {
+    await sleep(1500);
+    job = await canva(`${path}/${job.id}`);
+  }
+  if (job.status !== "success") throw new UserError("Canva se demoró demasiado. Intenta de nuevo.");
+  return job;
+}
+
+const canvaUpload = (draftId: string, body: Uint8Array<ArrayBuffer>) => ({
+  path: "asset-uploads",
+  method: "POST",
+  headers: {
+    "Content-Type": "application/octet-stream",
+    "Asset-Upload-Metadata": JSON.stringify({ name_base64: btoa(`bot-${draftId}`) }),
+  },
+  body,
+  signal: AbortSignal.timeout(60_000),
+});
+
+// deno-lint-ignore no-explicit-any
+function designId(job: any): string {
+  const { id, url } = job.result.design;
+  const found = id ?? url?.match(/\/design\/([^/?]+)/)?.[1];
+  if (!found) throw new UserError("Canva no entregó la pieza.");
+  return found;
+}
 
 // ---------- Borradores ----------
 
@@ -203,6 +256,15 @@ async function signedUrl(path: string) {
   return must(await db.storage.from(BUCKET).createSignedUrl(path, 3600))!.signedUrl;
 }
 
+/** WhatsApp solo muestra videos MP4 livianos; los demás van con un enlace. */
+async function fitsWhatsapp(url: string) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+  await response.body?.cancel();
+  const size = Number(response.headers.get("content-length"));
+  return response.ok && size > 0 && size <= WA_VIDEO_MAX &&
+    !!response.headers.get("content-type")?.startsWith("video/mp4");
+}
+
 async function preview(id: string) {
   const draft: Draft | null = must(await db.from("bot_drafts").select("*").eq("id", id).maybeSingle());
   if (!draft || draft.status !== "open" || !draft.image_path || !draft.cuerpo) return;
@@ -213,13 +275,23 @@ async function preview(id: string) {
     notes.push(`⚠️ Tiene ${caption.length} caracteres e Instagram permite ${CAPTION_MAX}. Acórtalo con /cuerpo.`);
   }
   if (webLength(caption) < WEB_MIN) notes.push("⚠️ El texto es muy corto y no llegará a la web.");
+
+  // deno-lint-ignore no-explicit-any
+  let header: any;
+  if (draft.formato === "imagen") {
+    header = { type: "image", image: { link: await signedUrl(draft.image_path) } };
+  } else if (await fitsWhatsapp(draft.image_path)) {
+    header = { type: "video", video: { link: draft.image_path } };
+  } else {
+    notes.unshift(`Ver video: ${BOT_URL}?video=${draft.id}`);
+  }
   const shown = caption.length > 700 ? `${caption.slice(0, 700).trim()}…` : caption;
 
   await send(draft.wa_from, {
     type: "interactive",
     interactive: {
       type: "button",
-      header: { type: "image", image: { link: await signedUrl(draft.image_path) } },
+      header,
       body: { text: `${shown}\n\n${notes.join("\n")}` },
       action: {
         buttons: [["publicar", "Publicar"], ["corregir", "Corregir"], ["cancelar", "Cancelar"]]
@@ -233,7 +305,8 @@ async function preview(id: string) {
 }
 
 async function render(draft: Draft) {
-  const { result } = await canvaJson("autofills", {
+  if (draft.formato !== "imagen") return renderVideo(draft);
+  const autofill = await canvaWait(canvaJson("autofills", {
     brand_template_id: CANVA_TEMPLATE,
     title: `BOT - ${draft.titular}`.slice(0, 100),
     data: {
@@ -241,13 +314,11 @@ async function render(draft: Draft) {
       etiqueta: { type: "text", text: draft.etiqueta },
       titular: { type: "text", text: draft.titular },
     },
-  });
-  const designId = result.design.id ?? result.design.url?.match(/\/design\/([^/?]+)/)?.[1];
-  if (!designId) throw new UserError("Canva no entregó la gráfica.");
-  const { urls } = await canvaJson("exports", {
-    design_id: designId,
+  }));
+  const { urls } = await canvaWait(canvaJson("exports", {
+    design_id: designId(autofill),
     format: { type: "jpg", quality: 90 },
-  });
+  }));
 
   const path = `${draft.id}/${draft.render_rev}.jpg`;
   must(await db.storage.from(BUCKET).upload(path, await download("Canva", urls[0]), {
@@ -260,6 +331,87 @@ async function render(draft: Draft) {
   await preview(draft.id);
 }
 
+// ---------- Videos y esperas largas ----------
+
+async function start(draft: Draft, { path, ...init }: RequestInit & { path: string }): Promise<Step> {
+  const { id } = await canva(path, init);
+  return { stage: path as Step["stage"], id, draftId: draft.id, rev: draft.render_rev, since: Date.now() };
+}
+
+const startVideo = (draft: Draft) =>
+  start(draft, canvaJson("autofills", {
+    brand_template_id: CANVA_VIDEO_TEMPLATES[draft.formato as "vertical" | "horizontal"],
+    title: `BOT - ${draft.titular}`.slice(0, 100),
+    data: {
+      video: { type: "video", asset_id: draft.canva_asset_id },
+      titular: { type: "text", text: draft.titular },
+    },
+  }));
+
+const renderVideo = async (draft: Draft) => advance(await startVideo(draft));
+
+/** Revisa un trabajo. Devuelve el mismo paso si sigue en curso, el siguiente, o null si terminó. */
+async function check(step: Step, draft: Draft): Promise<Step | null> {
+  if (step.stage === "instagram") return checkInstagram(step, draft);
+  // Se canceló o cambió el titular: otra ejecución está haciendo la versión nueva.
+  if (draft.status !== "open") return null;
+  if (step.stage !== "asset-uploads" && draft.render_rev !== step.rev) return null;
+
+  const job = await canva(`${step.stage}/${step.id}`);
+  if (job.status === "in_progress") return step;
+
+  if (step.stage === "asset-uploads") {
+    const { id, metadata, thumbnail } = job.asset;
+    if (metadata?.duration > 900) throw new UserError("El video dura más de 15 minutos, el máximo de Instagram.");
+    // Se relee porque el titular pudo cambiar mientras subía el video.
+    const current: Draft = must(await db.from("bot_drafts")
+      .update({ canva_asset_id: id, formato: videoFormat(metadata ?? thumbnail) })
+      .eq("id", draft.id).select("*").single())!;
+    return current.status === "open" ? startVideo(current) : null;
+  }
+  if (step.stage === "autofills") {
+    return start(draft, canvaJson("exports", {
+      design_id: designId(job),
+      format: { type: "mp4", quality: `${draft.formato}_1080p` },
+    }));
+  }
+  must(await db.from("bot_drafts").update({ image_path: job.urls[0] })
+    .eq("id", draft.id).eq("render_rev", step.rev));
+  await preview(draft.id);
+  return null;
+}
+
+/** Avanza hasta terminar. Si falta mucho, sigue en otra ejecución para no pasar el límite de tiempo. */
+async function advance(first: Step) {
+  const until = Date.now() + STEP_MS;
+  let step: Step | null = first;
+  while (step) {
+    const current: Step = step;
+    const draft: Draft = must(await db.from("bot_drafts").select("*").eq("id", current.draftId).single())!;
+    try {
+      if (Date.now() - current.since > WAIT_MAX_MS) {
+        throw new UserError("El proceso se demoró demasiado. Intenta de nuevo.");
+      }
+      step = await check(current, draft);
+      if (step && Date.now() > until) {
+        return await request("Bot", BOT_URL, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${SERVICE_KEY}`, "Content-Type": "application/json" },
+          body: JSON.stringify(step),
+        });
+      }
+    } catch (error) {
+      // Todavía no se publica nada, así que se puede reintentar con el mismo botón.
+      if (current.stage === "instagram") {
+        must(await db.from("bot_drafts").update({ status: "open" })
+          .eq("id", draft.id).eq("status", "publishing"));
+      }
+      return report(draft.wa_from, error);
+    }
+    if (step === current) await sleep(3000);
+  }
+}
+
 async function newPost(from: string, media: Media) {
   const command = parseCommand(media.caption ?? "");
   if (command?.name !== "post") return say(from, HELP);
@@ -267,8 +419,10 @@ async function newPost(from: string, media: Media) {
   if (!post.etiqueta || !post.titular) {
     return say(from, `Falta la sección o el titular.\n\n${HELP}`);
   }
-  if (media.mime_type && !/^image\/(jpeg|png|webp|heic)/.test(media.mime_type)) {
-    return say(from, "Ese archivo no es una foto que pueda usar. Manda un JPG o PNG.");
+  const mime = media.mime_type ?? "image/jpeg";
+  const isVideo = /^video\/(mp4|quicktime)/.test(mime);
+  if (!isVideo && !/^image\/(jpeg|png|webp|heic)/.test(mime)) {
+    return say(from, "No puedo usar ese archivo. Manda una foto JPG o PNG, o un video MP4.");
   }
 
   must(await db.from("bot_drafts").update({ status: "cancelled" })
@@ -277,22 +431,19 @@ async function newPost(from: string, media: Media) {
     ...post,
     wa_from: from,
     category: categoryFor(post.etiqueta),
+    formato: isVideo ? "video" : "imagen",
   }).select("*").single())!;
 
   await say(
     from,
-    "Armando la gráfica, demora unos segundos." +
+    (isVideo ? "Armando el video, puede demorar unos minutos." : "Armando la gráfica, demora unos segundos.") +
       (post.titular.length > 90 ? "\n⚠️ El titular es largo y puede no caber." : "") +
       (post.cuerpo ? "" : "\nMientras, mándame el cuerpo de la noticia."),
   );
 
-  const { asset } = await canvaJob("asset-uploads", {
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Asset-Upload-Metadata": JSON.stringify({ name_base64: btoa(`bot-${draft.id}`) }),
-    },
-    body: await whatsappMedia(media.id),
-  });
+  const upload = canvaUpload(draft.id, await whatsappMedia(media.id));
+  if (isVideo) return advance(await start(draft, upload));
+  const { asset } = await canvaWait(upload);
   // Se relee porque el titular pudo cambiar mientras subía la foto.
   const current: Draft = must(await db.from("bot_drafts").update({ canva_asset_id: asset.id })
     .eq("id", draft.id).select("*").single())!;
@@ -302,7 +453,7 @@ async function newPost(from: string, media: Media) {
 async function onText(from: string, text: string) {
   const command = parseCommand(text);
   if (command?.name === "post") {
-    return say(from, "Manda la foto con /post escrito en el mismo mensaje.");
+    return say(from, "Manda la foto o el video con /post escrito en el mismo mensaje.");
   }
   const draft = await openDraft(from);
   if (!draft) return say(from, HELP);
@@ -319,12 +470,12 @@ async function onText(from: string, text: string) {
       render_rev: draft.render_rev + 1,
     });
     await say(from, "Cambiando el titular…");
-    // Sin foto subida aún, newPost hará la gráfica con el titular nuevo.
+    // Sin archivo subido aún, la primera versión ya saldrá con el titular nuevo.
     return updated.canva_asset_id ? render(updated) : undefined;
   }
   if (value && (command?.name === "cuerpo" || (!command && !draft.cuerpo))) {
     const updated = await edit(draft, { cuerpo: value });
-    if (!updated.image_path) await say(from, "Texto guardado. Te muestro la gráfica apenas esté lista.");
+    if (!updated.image_path) await say(from, "Texto guardado. Te muestro la vista previa apenas esté lista.");
     return preview(draft.id);
   }
   return say(from, HELP);
@@ -334,6 +485,12 @@ async function onText(from: string, text: string) {
 
 async function instagramToken() {
   return await config(`instagram_access_token:${SITE}`) || env("INSTAGRAM_ACCESS_TOKEN");
+}
+
+async function instagram() {
+  const headers = { Authorization: `Bearer ${await instagramToken()}`, "Content-Type": "application/json" };
+  const me = await request("Instagram", `${IG_API}/me?fields=user_id`, { headers });
+  return { account: String(me.user_id ?? me.id), headers };
 }
 
 /** Pide a instagram-sync que cree la noticia. Devuelve su dirección, o null si aún no aparece. */
@@ -368,32 +525,54 @@ async function publish(from: string, id: string, version: number) {
     return say(from, `El texto pasa los ${CAPTION_MAX} caracteres. Acórtalo con /cuerpo.`);
   }
 
-  let account: string, container: string, headers: HeadersInit;
+  let container: string;
   try {
-    await say(from, "Publicando en Instagram…");
-    headers = { Authorization: `Bearer ${await instagramToken()}`, "Content-Type": "application/json" };
-    const me = await request("Instagram", `${IG_API}/me?fields=user_id`, { headers });
-    account = me.user_id ?? me.id;
+    await say(from, draft.formato === "imagen"
+      ? "Publicando en Instagram…"
+      : "Publicando en Instagram. Los videos demoran unos minutos, te aviso.");
+    const media = draft.formato === "imagen"
+      ? { image_url: await signedUrl(draft.image_path!) }
+      // La portada se toma a los 2 segundos, cuando el titular ya está en pantalla.
+      : { media_type: "REELS", video_url: draft.image_path, share_to_feed: true, thumb_offset: 2000 };
+    const { account, headers } = await instagram();
     ({ id: container } = await request("Instagram", `${IG_API}/${account}/media`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ image_url: await signedUrl(draft.image_path!), caption }),
+      body: JSON.stringify({ ...media, caption }),
     }));
-    let state = "IN_PROGRESS";
-    for (let attempt = 0; state === "IN_PROGRESS" && attempt < 15; attempt++) {
-      await sleep(2000);
-      ({ status_code: state } = await request(
-        "Instagram",
-        `${IG_API}/${container}?fields=status_code`,
-        { headers },
-      ));
-    }
-    if (state !== "FINISHED") throw new UserError("Instagram no pudo procesar la gráfica.");
   } catch (error) {
     // Todavía no se publica nada, así que se puede reintentar con el mismo botón.
     await setStatus({ status: "open" });
     throw error;
   }
+  return advance({ stage: "instagram", id: container, draftId: id, rev: draft.render_rev, since: Date.now() });
+}
+
+async function checkInstagram(step: Step, draft: Draft): Promise<Step | null> {
+  if (draft.status !== "publishing") return null;
+  const { account, headers } = await instagram();
+  const { status_code, status } = await request(
+    "Instagram",
+    `${IG_API}/${step.id}?fields=status_code,status`,
+    { headers },
+  );
+  if (status_code === "IN_PROGRESS") return step;
+  if (status_code !== "FINISHED") {
+    console.error(`Instagram ${status_code}: ${status}`);
+    throw new UserError(draft.formato === "imagen"
+      ? "Instagram no pudo procesar la gráfica."
+      : "Instagram no pudo procesar el video. Si la vista previa tiene más de un día, venció: rehazla con /titular.");
+  }
+  // Desde aquí puede haberse publicado: un error nunca debe reabrir el borrador.
+  await finish(draft, step.id, account, headers).catch((error) => report(draft.wa_from, error));
+  return null;
+}
+
+async function finish(draft: Draft, container: string, account: string, headers: HeadersInit) {
+  const from = draft.wa_from;
+  const caption = buildCaption(draft.titular, draft.cuerpo!);
+  const setStatus = async (values: Record<string, unknown>) =>
+    must(await db.from("bot_drafts").update(values).eq("id", draft.id));
 
   let mediaId: string;
   try {
@@ -436,28 +615,45 @@ async function onButton(from: string, buttonId: string) {
     await edit(draft, { status: "cancelled" });
     return say(from, "Borrador cancelado.");
   }
-  return say(from, "Mándame el cambio así:\n\n/titular nuevo titular\n\n/cuerpo nuevo texto\n\nPara cambiar la foto, manda otro /post.");
+  return say(from, "Mándame el cambio así:\n\n/titular nuevo titular\n\n/cuerpo nuevo texto\n\nPara cambiar la foto o el video, manda otro /post.");
 }
 
 // ---------- Webhook ----------
 
+async function report(to: string, error: unknown) {
+  console.error(error);
+  const reason = error instanceof UserError ? error.message : "Algo falló de mi lado.";
+  await say(to, `❌ ${reason}`).catch(console.error);
+}
+
 async function handle(message: Message) {
   try {
-    const media = message.image ?? message.document;
+    const media = message.image ?? message.video ?? message.document;
     const button = message.interactive?.button_reply?.id;
     if (media) await newPost(message.from, media);
     else if (button) await onButton(message.from, button);
     else if (message.text) await onText(message.from, message.text.body);
     else await say(message.from, HELP);
   } catch (error) {
-    console.error(error);
-    const reason = error instanceof UserError ? error.message : "Algo falló de mi lado.";
-    await say(message.from, `❌ ${reason}`).catch(console.error);
+    await report(message.from, error);
   }
+}
+
+function inBackground(work: Promise<unknown>) {
+  // deno-lint-ignore no-explicit-any
+  (globalThis as any).EdgeRuntime.waitUntil(work);
 }
 
 Deno.serve(async (req) => {
   const url = new URL(req.url);
+  const video = url.searchParams.get("video");
+  if (req.method === "GET" && video) {
+    // Enlace corto a la vista previa: la dirección de Canva es demasiado larga para un mensaje.
+    const { data } = await db.from("bot_drafts").select("image_path").eq("id", video).maybeSingle();
+    return data?.image_path?.startsWith("https://")
+      ? Response.redirect(data.image_path, 302)
+      : new Response("Este video ya no está disponible.", { status: 404 });
+  }
   if (req.method === "GET") {
     const valid = WA_VERIFY_TOKEN && url.searchParams.get("hub.mode") === "subscribe" &&
       url.searchParams.get("hub.verify_token") === WA_VERIFY_TOKEN;
@@ -466,6 +662,11 @@ Deno.serve(async (req) => {
       : new Response("Forbidden", { status: 403 });
   }
   if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
+
+  if (SERVICE_KEY && req.headers.get("authorization") === `Bearer ${SERVICE_KEY}`) {
+    inBackground(advance(await req.json()));
+    return Response.json({ ok: true });
+  }
 
   const raw = new Uint8Array(await req.arrayBuffer());
   if (!await validSignature(WA_APP_SECRET, raw, req.headers.get("x-hub-signature-256"))) {
@@ -477,6 +678,9 @@ Deno.serve(async (req) => {
   for (const entry of payload.entry ?? []) {
     for (const { value } of entry.changes ?? []) {
       if (value?.metadata?.phone_number_id !== WA_PHONE_ID) continue;
+      for (const status of value.statuses ?? []) {
+        if (status.status === "failed") console.error("WhatsApp no entregó:", JSON.stringify(status.errors));
+      }
       for (const message of (value.messages ?? []) as Message[]) {
         if (!WA_ALLOWED.includes(message.from)) continue;
         // Meta reenvía mensajes: cada ID se atiende una sola vez.
@@ -489,7 +693,6 @@ Deno.serve(async (req) => {
   }
 
   // Se responde altiro a Meta y el trabajo sigue en segundo plano.
-  // deno-lint-ignore no-explicit-any
-  (globalThis as any).EdgeRuntime.waitUntil(Promise.all(accepted.map(handle)));
+  inBackground(Promise.all(accepted.map(handle)));
   return new Response("OK");
 });
