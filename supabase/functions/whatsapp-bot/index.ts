@@ -252,6 +252,25 @@ async function edit(draft: Draft, changes: Partial<Draft>): Promise<Draft> {
   return updated;
 }
 
+/** Borra solo los borradores cancelados hace más de un día. Las noticias publicadas no se tocan. */
+async function cleanUp() {
+  const old: Draft[] = must(await db.from("bot_drafts").select("*").eq("status", "cancelled")
+    .lt("updated_at", new Date(Date.now() - 86_400_000).toISOString()).limit(10))!;
+  for (const draft of old) {
+    if (draft.formato === "imagen") {
+      const files = Array.from({ length: draft.render_rev }, (_, i) => `${draft.id}/${i + 1}.jpg`);
+      must(await db.storage.from(BUCKET).remove(files));
+    }
+    if (draft.canva_asset_id) {
+      await request("Canva", `${CANVA_API}/assets/${draft.canva_asset_id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${await canvaToken()}` },
+      }).catch(console.error); // Si ya no está en Canva, igual se borra el borrador.
+    }
+    must(await db.from("bot_drafts").delete().eq("id", draft.id).eq("status", "cancelled"));
+  }
+}
+
 async function signedUrl(path: string) {
   return must(await db.storage.from(BUCKET).createSignedUrl(path, 3600))!.signedUrl;
 }
@@ -693,6 +712,6 @@ Deno.serve(async (req) => {
   }
 
   // Se responde altiro a Meta y el trabajo sigue en segundo plano.
-  inBackground(Promise.all(accepted.map(handle)));
+  if (accepted.length) inBackground(Promise.all(accepted.map(handle)).then(cleanUp).catch(console.error));
   return new Response("OK");
 });
